@@ -1,41 +1,91 @@
 package com.zgcwkj.comm;
 
+import java.util.HashSet;
+import java.util.Set;
+
 /**
- * 小米备份进度回调参数工具
- * 原生NASTransferService会直接对回调里的String调用isEmpty，传null会导致备份进程崩溃
+ * 小米备份进度回调分发与参数兜底工具
  */
 public final class ProgressCallbackHelp {
 
+    private static final String TAG = "XpMiBackup";
+    /**
+     * DFS SDK的进度回调接口，模块按接口上声明的方法名回调
+     */
+    private static final String LISTENER_CLASS = "com.xiaomi.dist.file.client.common.IFileOperationProgressListener";
+    /**
+     * 已提示过的回调异常，按回调类型去重，避免进度事件持续刷日志
+     */
+    private static final Set<String> reportedMissing = new HashSet<>();
+
+    /**
+     * 工具类不允许实例化
+     */
     private ProgressCallbackHelp() {
     }
 
     /**
-     * 将可能为空的字符串转换为非null字符串
-     *
-     * @param value 原始字符串
-     * @return value为null时返回空字符串，否则返回原值
+     * 按接口方法名回调，方法缺失和调用失败都只提示一次
      */
-    public static String safeString(String value) {
+    private static void invoke(Object listener, String method, Class<?>[] params, Object... args) {
+        var listenerName = listener.getClass().getName();
+        try {
+            var clazz = Class.forName(LISTENER_CLASS, false, listener.getClass().getClassLoader());
+            clazz.getMethod(method, params).invoke(listener, args);
+        } catch (ClassNotFoundException | NoSuchMethodException e) {
+            reportOnce(method + ":missing:" + listenerName, "progress callback method not found: " + method + " on " + listenerName, e);
+        } catch (Throwable e) {
+            reportOnce(method + ":failed:" + listenerName, "progress callback failed: " + method + " on " + listenerName, e);
+        }
+    }
+
+    /**
+     * 同一个问题只记一条日志
+     */
+    private static void reportOnce(String key, String message, Throwable e) {
+        synchronized (reportedMissing) {
+            if (!reportedMissing.add(key)) {
+                return;
+            }
+        }
+        LogHelp.e(TAG, message, e);
+    }
+
+    /**
+     * 把可能为空的字符串转成空字符串
+     */
+    private static String safeString(String value) {
+        // 原生NASTransferService会直接对回调里的String调用isEmpty，传null会导致备份进程崩溃
         return value == null ? "" : value;
     }
 
     /**
-     * 清洗反射调用进度回调时的String参数
-     * 只处理参数类型声明为String且实参为null的位置，其他参数保持不变
-     *
-     * @param types 目标方法参数类型
-     * @param args 目标方法实参
-     * @return 清洗后的实参数组
+     * 通知小米DFS进度回调开始
      */
-    public static Object[] sanitizeStringArgs(Class<?>[] types, Object[] args) {
-        if (types == null || args == null) {
-            return args;
+    public static void notifyStart(Object listener, String taskId) {
+        if (listener == null) {
+            return;
         }
-        for (var i = 0; i < types.length && i < args.length; i++) {
-            if (types[i] == String.class && args[i] == null) {
-                args[i] = "";
-            }
+        invoke(listener, "Y0", new Class[]{String.class}, safeString(taskId));
+    }
+
+    /**
+     * 通知小米DFS进度回调进度
+     */
+    public static void notifyProgress(Object listener, String taskId, long current, long total) {
+        if (listener == null) {
+            return;
         }
-        return args;
+        invoke(listener, "D0", new Class[]{String.class, long.class, long.class}, safeString(taskId), current, total);
+    }
+
+    /**
+     * 通知小米DFS进度回调结束
+     */
+    public static void notifyFinish(Object listener, String taskId, int code, String msg) {
+        if (listener == null) {
+            return;
+        }
+        invoke(listener, "l0", new Class[]{String.class, int.class, String.class}, safeString(taskId), code, safeString(msg));
     }
 }

@@ -35,7 +35,11 @@ public class SmbFileHelp {
         final String backupPath;
         final com.hierynomus.smbj.session.Session session;
         final com.hierynomus.smbj.connection.Connection connection;
+        final SMBClient client;
 
+        /**
+         * 读取SMB配置并建立连接、会话和共享
+         */
         SmbSession(String shareName) {
             var cfg = ConfigHelp.load();
             var server = cfg.optString("smb_server", "");
@@ -44,15 +48,28 @@ public class SmbFileHelp {
             var pass = cfg.optString("smb_pass", "");
             this.backupPath = cfg.optString("backup_path", "");
 
+            SMBClient openedClient = null;
+            com.hierynomus.smbj.connection.Connection openedConnection = null;
+            com.hierynomus.smbj.session.Session openedSession = null;
+            DiskShare openedShare = null;
             try {
                 var config = SmbConfig.builder().build();
-                var client = new SMBClient(config);
-                this.connection = client.connect(server, port);
-                this.session = this.connection.authenticate(new AuthenticationContext(user, pass.toCharArray(), ""));
-                this.share = (DiskShare) session.connectShare(shareName);
+                openedClient = new SMBClient(config);
+                openedConnection = openedClient.connect(server, port);
+                openedSession = openedConnection.authenticate(new AuthenticationContext(user, pass.toCharArray(), ""));
+                openedShare = (DiskShare) openedSession.connectShare(shareName);
             } catch (Exception e) {
+                // 认证或连接共享失败时释放已建立的部分资源，避免连接/线程泄漏
+                closeQuietly(openedShare);
+                closeQuietly(openedSession);
+                closeQuietly(openedConnection);
+                closeQuietly(openedClient);
                 throw new RuntimeException("SMB connect failed: " + server + ":" + port, e);
             }
+            this.client = openedClient;
+            this.connection = openedConnection;
+            this.session = openedSession;
+            this.share = openedShare;
         }
 
         /** 创建远程目录 */
@@ -83,11 +100,28 @@ public class SmbFileHelp {
             }
         }
 
+        /**
+         * 按共享、会话、连接、客户端的顺序释放资源
+         */
         @Override
         public void close() {
-            try { share.close(); } catch (Exception ignored) {}
-            try { session.close(); } catch (Exception ignored) {}
-            try { connection.close(); } catch (Exception ignored) {}
+            closeQuietly(share);
+            closeQuietly(session);
+            closeQuietly(connection);
+            closeQuietly(client);
+        }
+
+        /**
+         * 关闭资源并忽略关闭异常
+         */
+        private static void closeQuietly(AutoCloseable closeable) {
+            if (closeable == null) {
+                return;
+            }
+            try {
+                closeable.close();
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -140,8 +174,8 @@ public class SmbFileHelp {
         }
     }
 
-    /** 递归删除SMB目录
-     * 兼容完整云端路径和相对备份目录名两种删除调用
+    /**
+     * 归一化删除路径，兼容完整云端路径和相对备份目录名两种删除调用
      */
     private static String normalizeDeletePath(String backupPath, String remoteDir) {
         if (remoteDir == null || remoteDir.isEmpty()) {
@@ -157,6 +191,9 @@ public class SmbFileHelp {
         return backupPath + "/" + path;
     }
 
+    /**
+     * 递归删除目录及其下所有文件和子目录
+     */
     private static void deleteDirRecursive(DiskShare share, String path) {
         try {
             var entries = share.list(path);
@@ -191,6 +228,9 @@ public class SmbFileHelp {
         throw lastError;
     }
 
+    /**
+     * 单次整文件上传，失败由调用方重试
+     */
     private static String doUpload(String localPath, String remoteDir) throws Exception {
         try (var s = new SmbSession(ConfigHelp.getString("smb_share", ""))) {
             var localFile = new File(localPath);
@@ -219,6 +259,9 @@ public class SmbFileHelp {
         throw lastError;
     }
 
+    /**
+     * 单次带进度回调的整文件上传，失败由调用方重试
+     */
     private static void doUploadToSmb(String localPath, Object progressListener, String remoteDir, String taskId) throws Exception {
         try (var s = new SmbSession(ConfigHelp.getString("smb_share", ""))) {
             var localFile = new File(localPath);
@@ -230,7 +273,7 @@ public class SmbFileHelp {
             var remotePath = (remoteDir != null && !remoteDir.isEmpty() ? remoteDir + "/" : "") + localFile.getName();
             uploadWholeFileToSmb(s.share, localFile, remotePath, progressListener, taskId, 0L, fileSize);
 
-            notifyFinish(progressListener, taskId, 0, "success");
+            ProgressCallbackHelp.notifyFinish(progressListener, taskId, 0, "success");
         }
     }
 
@@ -238,11 +281,14 @@ public class SmbFileHelp {
      * SMB整文件上传，CloudFileHelp会在进入这里前统一处理切片
      */
     private static long uploadWholeFileToSmb(DiskShare share, File localFile, String remotePath, Object progressListener, String taskId, long baseWritten, long totalSize) throws Exception {
-        var smbFile = openSmbOutput(share, remotePath);
-        try (var fis = new FileInputStream(localFile); var fos = smbFile.getOutputStream()) {
-            return streamCopyWithProgress(fis, fos, progressListener, taskId, baseWritten, totalSize);
-        } finally {
-            try { smbFile.close(); } catch (Exception ignored) {}
+        try (var fis = new FileInputStream(localFile)) {
+            // 先打开本地文件，避免本地文件已删除时把远端同名文件清空
+            var smbFile = openSmbOutput(share, remotePath);
+            try (var fos = smbFile.getOutputStream()) {
+                return streamCopyWithProgress(fis, fos, progressListener, taskId, baseWritten, totalSize);
+            } finally {
+                try { smbFile.close(); } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -293,7 +339,7 @@ public class SmbFileHelp {
             var now = System.currentTimeMillis();
             if (listener != null && (now - lastReportTime >= 200 || current == totalSize)) {
                 lastReportTime = now;
-                notifyProgress(listener, taskId, current, totalSize);
+                ProgressCallbackHelp.notifyProgress(listener, taskId, current, totalSize);
             }
         }
         return total;
@@ -307,44 +353,5 @@ public class SmbFileHelp {
             EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
             SMB2CreateDisposition.FILE_OVERWRITE_IF,
             EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
-    }
-
-    /** IFileOperationProgressListener回调：通知进度 */
-    private static void notifyProgress(Object listener, String taskId, long current, long total) {
-        if (listener == null) return;
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        invokeProgress(listener, "D0", new Class[]{String.class, long.class, long.class}, taskId, current, total);
-    }
-
-    /** IFileOperationProgressListener回调：通知完成 */
-    private static void notifyFinish(Object listener, String taskId, int code, String msg) {
-        if (listener == null) return;
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        msg = ProgressCallbackHelp.safeString(msg);
-        invokeProgress(listener, "l0", new Class[]{String.class, int.class, String.class}, taskId, code, msg);
-    }
-
-    /** 按参数签名查找进度回调方法 */
-    private static void invokeProgress(Object listener, String method, Class<?>[] types, Object... args) {
-        try {
-            listener.getClass().getMethod(method, types).invoke(listener, args);
-        } catch (Exception e) {
-            try {
-                for (var m : listener.getClass().getMethods()) {
-                    if (m.getParameterCount() != types.length || m.getReturnType() != void.class) continue;
-                    var matched = true;
-                    for (var i = 0; i < types.length; i++) {
-                        if (m.getParameterTypes()[i] != types[i]) {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if (matched) {
-                        m.invoke(listener, args);
-                        return;
-                    }
-                }
-            } catch (Exception ignored) {}
-        }
     }
 }

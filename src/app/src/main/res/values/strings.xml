@@ -49,6 +49,8 @@
     <string name="toast_backup_app_missing">未找到备份APP，请确认已安装小米备份</string>
     <string name="toast_market_app_missing">未找到小米应用商店</string>
     <string name="toast_config_saved">配置已保存</string>
+    <string name="toast_config_save_failed">配置保存失败，请检查存储权限</string>
+    <string name="toast_invalid_smb_port">端口需为 1-65535 的数字</string>
     <string name="toast_connection_success">连接成功，配置已保存</string>
     <string name="toast_connection_failed">配置已保存，但连接失败，请检查参数</string>
 

@@ -11,6 +11,9 @@ public final class LocalBackupFileHelp {
     public static final String TEMP_BACKUP_ROOT = "/sdcard/MIUI/backup/AllBackupTemp/";
     private static final String TAG = "XpMiBackup";
 
+    /**
+     * 工具类不允许实例化
+     */
     private LocalBackupFileHelp() {
     }
 

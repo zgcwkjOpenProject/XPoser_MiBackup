@@ -74,8 +74,7 @@ public class CloudFileHelp {
     }
 
     /**
-     * 按异常链识别常见连接失败场景，尽量返回用户能看懂的中文原因；
-     * 未识别时兜底返回原始异常信息
+     * 按异常链识别常见连接失败场景并返回用户能看懂的中文原因，未识别时兜底返回原始异常信息
      */
     private static String buildFailureReason(android.content.Context ctx, Throwable t) {
         var chain = new StringBuilder();
@@ -196,22 +195,6 @@ public class CloudFileHelp {
     }
 
     /**
-     * 上传本地文件，不回调小米DFS进度
-     */
-    public static String upload(String localPath, String remoteDir) {
-        try {
-            var localFile = new File(localPath);
-            if (shouldChunk(localFile.length())) {
-                return uploadChunked(localFile, remoteDir, null, "");
-            }
-            return uploadSingle(localPath, remoteDir);
-        } catch (Exception e) {
-            logError("upload failed [protocol=" + getProtocol() + "]", e);
-            return "ERROR: " + e.getMessage();
-        }
-    }
-
-    /**
      * 上传备份文件，并回调小米DFS传输进度
      */
     public static void uploadWithProgress(String localPath, Object progressListener, String remoteDir, String taskId) {
@@ -219,13 +202,13 @@ public class CloudFileHelp {
             var localFile = new File(localPath);
             if (shouldChunk(localFile.length())) {
                 uploadChunked(localFile, remoteDir, progressListener, taskId);
-                notifyFinish(progressListener, taskId, 0, "success");
+                ProgressCallbackHelp.notifyFinish(progressListener, taskId, 0, "success");
             } else {
                 uploadSingleWithProgress(localPath, progressListener, remoteDir, taskId);
             }
         } catch (Exception e) {
             logError("uploadWithProgress failed [protocol=" + getProtocol() + "]", e);
-            notifyFinish(progressListener, taskId, -1, e.getMessage());
+            ProgressCallbackHelp.notifyFinish(progressListener, taskId, -1, e.getMessage());
         }
     }
 
@@ -242,48 +225,6 @@ public class CloudFileHelp {
         } catch (Exception e) {
             logError("downloadFile failed [protocol=" + getProtocol() + "]", e);
             return "ERROR: " + e.getMessage();
-        }
-    }
-
-    /**
-     * 按恢复侧本地路径推导远端路径并下载文件
-     */
-    public static void downloadFromCloud(String localPath) {
-        try {
-            var remotePath = remotePathFromRestoreLocal(localPath);
-            if (remotePath != null && !remotePath.isEmpty()) {
-                downloadFile(remotePath, localPath);
-            }
-        } catch (Exception e) {
-            logError("downloadFromCloud failed [protocol=" + getProtocol() + "]", e);
-        }
-    }
-
-    /**
-     * 读取所有备份目录里的descript.xml内容
-     */
-    public static List<String> readBackupXmls() {
-        try {
-            var xmlList = new java.util.ArrayList<String>();
-            var backupPath = ConfigHelp.getString("backup_path", "");
-            for (var dirName : listDirs()) {
-                var local = File.createTempFile("descript", ".xml");
-                try {
-                    var result = downloadFile(remotePath(backupDirPath(backupPath, dirName), "descript.xml"), local.getAbsolutePath());
-                    if (result != null && !result.startsWith("ERROR:")) {
-                        var xml = new String(java.nio.file.Files.readAllBytes(local.toPath()), java.nio.charset.StandardCharsets.UTF_8);
-                        xmlList.add(dirName + "|" + xml);
-                    }
-                } catch (Exception e) {
-                    logError("readBackupXmls descript failed [dir=" + dirName + "]", e);
-                } finally {
-                    deleteTempFile(local);
-                }
-            }
-            return xmlList;
-        } catch (Exception e) {
-            logError("readBackupXmls failed [protocol=" + getProtocol() + "]", e);
-            return List.of();
         }
     }
 
@@ -419,7 +360,7 @@ public class CloudFileHelp {
                     if (uploadResult != null && uploadResult.startsWith("ERROR:")) {
                         throw new IllegalStateException(uploadResult);
                     }
-                    notifyProgress(listener, taskId, totalWritten, fileSize);
+                    ProgressCallbackHelp.notifyProgress(listener, taskId, totalWritten, fileSize);
                 } finally {
                     deleteTempFile(partFile);
                 }
@@ -558,38 +499,6 @@ public class CloudFileHelp {
         }
     }
 
-    /** 根据恢复侧本地文件推导云端路径 */
-    private static String remotePathFromRestoreLocal(String localPath) throws Exception {
-        var localFile = new File(localPath);
-        var parent = localFile.getParentFile();
-        if (parent == null) {
-            return null;
-        }
-        var dirName = parent.getName();
-        var fileName = localFile.getName();
-        var backupPath = ConfigHelp.getString("backup_path", "");
-        var remoteDir = backupDirPath(backupPath, dirName);
-        if (!fileName.equals("restoring")) {
-            return remotePath(remoteDir, fileName);
-        }
-
-        var descriptFile = new File(parent, "descript.xml");
-        if (!descriptFile.exists()) {
-            return null;
-        }
-        var content = new String(java.nio.file.Files.readAllBytes(descriptFile.toPath()), java.nio.charset.StandardCharsets.UTF_8);
-        var idx = content.indexOf("<bakFile>");
-        if (idx < 0) {
-            return null;
-        }
-        var endIdx = content.indexOf("</bakFile>", idx);
-        if (endIdx <= 0) {
-            return null;
-        }
-        var bakFileName = content.substring(idx + 9, endIdx);
-        return remotePath(remoteDir, bakFileName);
-    }
-
     /** 合成备份目录路径 */
     private static String backupDirPath(String backupPath, String dirName) {
         return backupPath == null || backupPath.isEmpty() ? dirName : backupPath + "/" + dirName;
@@ -636,59 +545,6 @@ public class CloudFileHelp {
     private static void deleteTempFile(File file) {
         if (file != null && file.exists() && !file.delete()) {
             logError("delete temp chunk file failed", new IllegalStateException(file.getAbsolutePath()));
-        }
-    }
-
-    /** 通知IFileOperationProgressListener.onProgress或混淆后的等价方法 */
-    private static void notifyProgress(Object listener, String taskId, long current, long total) {
-        if (listener == null) return;
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        try {
-            listener.getClass().getMethod("D0", String.class, long.class, long.class).invoke(listener, taskId, current, total);
-        } catch (Exception e) {
-            try {
-                for (var method : listener.getClass().getMethods()) {
-                    if (method.getParameterCount() == 3
-                        && method.getParameterTypes()[0] == String.class
-                        && method.getParameterTypes()[1] == long.class
-                        && method.getParameterTypes()[2] == long.class
-                        && method.getReturnType() == void.class) {
-                        method.invoke(listener, taskId, current, total);
-                        return;
-                    }
-                }
-            } catch (Exception fallbackError) {
-                logError("notifyProgress fallback failed", fallbackError);
-            }
-        }
-    }
-
-    /**
-     * 通知IFileOperationProgressListener.onFinish或混淆后的等价方法
-     */
-    private static void notifyFinish(Object listener, String taskId, int code, String msg) {
-        if (listener == null) {
-            return;
-        }
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        msg = ProgressCallbackHelp.safeString(msg);
-        try {
-            listener.getClass().getMethod("onFinish", String.class, int.class, String.class).invoke(listener, taskId, code, msg);
-        } catch (Exception e) {
-            try {
-                for (var method : listener.getClass().getMethods()) {
-                    if (method.getParameterCount() == 3
-                        && method.getParameterTypes()[0] == String.class
-                        && method.getParameterTypes()[1] == int.class
-                        && method.getParameterTypes()[2] == String.class
-                        && method.getReturnType() == void.class) {
-                        method.invoke(listener, taskId, code, msg);
-                        return;
-                    }
-                }
-            } catch (Exception fallbackError) {
-                logError("notifyFinish fallback failed", fallbackError);
-            }
         }
     }
 

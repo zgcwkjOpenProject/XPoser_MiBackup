@@ -58,14 +58,14 @@ app/src/main/java/com/zgcwkj/
     CustomHttpFileHelp.java 自定义 HTTP 脚本实现
     LocalBackupFileHelp.java 小米备份本地临时文件工具
     LogHelp.java          日志输出（logcat + 文件）
-    ProgressCallbackHelp.java 进度回调参数清洗
+    ProgressCallbackHelp.java 进度回调分发与参数清洗
   xpmibackup/
     XposedEntry.java      Xposed 入口
     MainActivity.java     配置界面 Activity
     hook/
-      SettingsHook.java   设置页入口和虚拟设备展示
+      SettingsHook.java   设置页入口和智能存储开关放行
       AIDLHook.java       DFS AIDL 重定向
-      BackupHook.java     备份 App 页面、通知、焦点和取消处理
+      BackupHook.java     备份 App 页面、通知、焦点、取消处理和智能存储设备列表
       AutoBackupHook.java 自动备份设置和调度处理
     ui/
       DeviceConfigFragment.java   虚拟设备配置
@@ -76,10 +76,10 @@ app/src/main/java/com/zgcwkj/
 
 | 模块 | 作用 |
 | --- | --- |
-| `SettingsHook` | 在设置 App 中注入配置入口，并展示虚拟智能存储设备 |
+| `SettingsHook` | 在设置 App 中注入配置入口，放行智能存储功能入口并替换设备描述 |
 | `AIDLHook` | 模拟 DFS 服务连接，拦截备份 App 的上传、下载和目录查询 |
 | `CloudFileHelp` | 统一分发 SMB、WebDAV、自定义 HTTP，并处理跨协议切片 |
-| `BackupHook` | 修正备份 App 页面、通知、进度焦点和取消清理 |
+| `BackupHook` | 修正备份 App 页面、通知、进度焦点和取消清理，并提供智能存储设备列表 |
 | `AutoBackupHook` | 接入备份 App 原生自动备份设置和调度链路 |
 
 ## 编译

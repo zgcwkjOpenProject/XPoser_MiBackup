@@ -49,6 +49,8 @@
     <string name="toast_backup_app_missing">Backup app not found. Please make sure Xiaomi Backup is installed.</string>
     <string name="toast_market_app_missing">Xiaomi App Store not found.</string>
     <string name="toast_config_saved">Configuration saved.</string>
+    <string name="toast_config_save_failed">Failed to save configuration. Check storage permission.</string>
+    <string name="toast_invalid_smb_port">Port must be a number between 1 and 65535.</string>
     <string name="toast_connection_success">Connection succeeded. Configuration saved.</string>
     <string name="toast_connection_failed">Configuration saved, but the connection failed. Please check the settings.</string>
 

@@ -109,6 +109,21 @@ public class ServiceConfigFragment extends Fragment {
      * 后台线程执行网络测试，主线程更新UI
      */
     private void testAndSave() {
+        var port = parseSmbPort();
+        if (port == null && rbSmb.isChecked()) {
+            Toast.makeText(getActivity(), R.string.toast_invalid_smb_port, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // 先在主线程读取输入框并保存配置，保存失败时保留输入方便继续修改
+        if (!saveConfig(port)) {
+            Toast.makeText(getActivity(), R.string.toast_config_save_failed, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        var host = getActivity();
+        if (host == null) {
+            return;
+        }
         // 禁用按钮，显示转圈
         btnSave.setEnabled(false);
         btnSave.setText(R.string.testing_connection);
@@ -116,23 +131,32 @@ public class ServiceConfigFragment extends Fragment {
 
         new Thread(() -> {
             // testConnection会从配置文件读取最新协议参数
-            saveConfig();
-            var activity = getActivity();
-            var reason = com.zgcwkj.comm.CloudFileHelp.testConnectionDetail(activity);
-            if (activity == null) return;
+            var reason = com.zgcwkj.comm.CloudFileHelp.testConnectionDetail(host);
 
-            activity.runOnUiThread(() -> {
+            host.runOnUiThread(() -> {
                 testingPanel.setVisibility(View.GONE);
                 btnSave.setEnabled(true);
                 btnSave.setText(R.string.test_and_save_config);
 
                 if (reason == null) {
-                    Toast.makeText(activity, R.string.toast_connection_success, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(host, R.string.toast_connection_success, Toast.LENGTH_SHORT).show();
                 } else {
-                    Toast.makeText(activity, activity.getString(R.string.toast_connection_failed) + "\n" + reason, Toast.LENGTH_LONG).show();
+                    Toast.makeText(host, host.getString(R.string.toast_connection_failed) + "\n" + reason, Toast.LENGTH_LONG).show();
                 }
             });
         }).start();
+    }
+
+    /**
+     * 读取SMB端口，非法时返回null
+     */
+    private Integer parseSmbPort() {
+        try {
+            var port = Integer.parseInt(etSmbPort.getText().toString().trim());
+            return port >= 1 && port <= 65535 ? port : null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
@@ -168,14 +192,14 @@ public class ServiceConfigFragment extends Fragment {
      * 将当前选中的协议和连接参数保存到配置文件
      * 参数用于CloudFileHelp建立连接时读取
      */
-    private void saveConfig() {
+    private boolean saveConfig(Integer smbPort) {
         try {
             var cfg = com.zgcwkj.comm.ConfigHelp.load();
             cfg.put("protocol", selectedProtocol());
             cfg.put("upload_threads", etUploadThreads.getText().toString().trim());
             cfg.put("chunk_size_mb", etChunkSizeMb.getText().toString().trim());
             cfg.put("smb_server", etSmbServer.getText().toString().trim());
-            cfg.put("smb_port", Integer.parseInt(etSmbPort.getText().toString().trim()));
+            cfg.put("smb_port", smbPort != null ? smbPort : cfg.optInt("smb_port", 445));
             cfg.put("smb_share", etSmbShare.getText().toString().trim());
             cfg.put("smb_user", etSmbUser.getText().toString().trim());
             cfg.put("smb_pass", etSmbPass.getText().toString());
@@ -185,9 +209,10 @@ public class ServiceConfigFragment extends Fragment {
             cfg.remove("custom_base_url");
             cfg.remove("custom_token");
             cfg.put("custom_script_b64", encodeScript(etCustomScript.getText().toString()));
-            com.zgcwkj.comm.ConfigHelp.save(cfg);
+            return com.zgcwkj.comm.ConfigHelp.save(cfg);
         } catch (Exception e) {
             LogHelp.e(TAG, "save service config failed: " + e.getMessage(), e);
+            return false;
         }
     }
 

@@ -44,8 +44,8 @@ public class DeviceConfigFragment extends Fragment {
 
         // 点击事件
         btnSave.setOnClickListener(v -> {
-            saveConfig();
-            Toast.makeText(getActivity(), R.string.toast_config_saved, Toast.LENGTH_SHORT).show();
+            var saved = saveConfig();
+            Toast.makeText(getActivity(), saved ? R.string.toast_config_saved : R.string.toast_config_save_failed, Toast.LENGTH_SHORT).show();
         });
 
         // 底部链接
@@ -75,7 +75,7 @@ public class DeviceConfigFragment extends Fragment {
     /**
      * 将输入框内容保存到配置文件
      */
-    private void saveConfig() {
+    private boolean saveConfig() {
         try {
             var cfg = com.zgcwkj.comm.ConfigHelp.load();
             var name = etDeviceName.getText().toString().trim();
@@ -88,9 +88,10 @@ public class DeviceConfigFragment extends Fragment {
             cfg.put("backup_path", path);
             cfg.put("backup_max", count);
             cfg.put("log_enabled", swLogEnabled.isChecked() ? "true" : "false");
-            com.zgcwkj.comm.ConfigHelp.save(cfg);
+            return com.zgcwkj.comm.ConfigHelp.save(cfg);
         } catch (Exception e) {
             LogHelp.e(TAG, "save device config failed: " + e.getMessage(), e);
+            return false;
         }
     }
 

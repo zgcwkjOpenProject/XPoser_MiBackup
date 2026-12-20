@@ -6,16 +6,22 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.database.MatrixCursor;
 import android.os.Bundle;
 import android.view.View;
 import com.zgcwkj.comm.CloudFileHelp;
+import com.zgcwkj.comm.ConfigHelp;
 import com.zgcwkj.comm.LogHelp;
+import com.zgcwkj.comm.ReflectHelp;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -32,6 +38,8 @@ public class BackupHook {
     private static final ThreadLocal<Boolean> closingProgressPage = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final Set<String> activeBackupDirs = Collections.synchronizedSet(new LinkedHashSet<>());
     private static volatile boolean activeBackupInProgress;
+    private static volatile boolean workingTitleMissingWarned;
+    private static volatile boolean taskListMissingWarned;
     private static final WeakHashMap<Object, Object> nasRecyclerViews = new WeakHashMap<>();
 
     /**
@@ -41,9 +49,11 @@ public class BackupHook {
         hookFinishButtonClick();
         hookNasTransferAdapterScroll(lpparam);
         hookSuspendNotification(lpparam);
+        hookNasWorkingNotification(lpparam);
         hookBackupNotifications();
         hookForegroundNotificationStop();
         hookNasAbort(lpparam);
+        hookNasDeviceProvider(lpparam);
     }
 
     /**
@@ -93,7 +103,6 @@ public class BackupHook {
             var recyclerViewClass = XposedHelpers.findClass("androidx.recyclerview.widget.RecyclerView", lpparam.classLoader);
             hookRecyclerViewSetAdapter(adapterClass, recyclerViewClass);
             hookNasTransferListener(lpparam);
-            hookAdapterItemStart(adapterClass);
         } catch (Throwable e) {
             logError("BackupHook: hook NAS transfer adapter scroll failed", e);
         }
@@ -142,23 +151,6 @@ public class BackupHook {
         } catch (Throwable e) {
             logError("BackupHook: hook NAS transfer listener failed", e);
         }
-    }
-
-    /**
-     * Hook旧版公开itemStart开始事件方法，作为监听回调之外的滚动兜底
-     */
-    private void hookAdapterItemStart(Class<?> adapterClass) {
-        try {
-            XposedHelpers.findAndHookMethod(adapterClass, "itemStart", String.class, Integer.TYPE, new XC_MethodHook() {
-                /**
-                 * 原方法更新状态后滚动到当前任务位置
-                 */
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                    scrollNasRecyclerToTask(param.thisObject, (String) param.args[0], ((Integer) param.args[1]).intValue());
-                }
-            });
-        } catch (Throwable ignored) {}
     }
 
     /**
@@ -237,23 +229,29 @@ public class BackupHook {
     }
 
     /**
-     * 兼容旧版mDataList和新版混淆字段，找出Adapter里的TaskItem列表
+     * 找出Adapter里的TaskItem列表，取该类里唯一的List字段
+     * 按字段类型定位，不依赖字段名
      */
-    private static List<?> findTaskList(Object adapter) throws Exception {
-        for (var fieldName : new String[]{"mDataList", "f1679f"}) {
+    private static List<?> findTaskList(Object adapter) {
+        var listFields = new ArrayList<Field>();
+        for (var field : adapter.getClass().getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) && List.class.isAssignableFrom(field.getType())) {
+                listFields.add(field);
+            }
+        }
+        // 只在类型唯一时取用，出现多个List字段就放弃，不猜是哪一个
+        if (listFields.size() == 1) {
             try {
-                var value = readField(adapter, fieldName);
+                var value = readField(adapter, listFields.get(0).getName());
                 if (value instanceof List) {
                     return (List<?>) value;
                 }
-            } catch (Throwable ignored) {}
-        }
-        for (var field : adapter.getClass().getDeclaredFields()) {
-            field.setAccessible(true);
-            var value = field.get(adapter);
-            if (value instanceof List) {
-                return (List<?>) value;
+            } catch (Throwable ignored) {
             }
+        }
+        if (!taskListMissingWarned) {
+            taskListMissingWarned = true;
+            LogHelp.w(TAG, "findTaskList failed: no unique list field matched " + adapter.getClass().getName());
         }
         return null;
     }
@@ -276,25 +274,122 @@ public class BackupHook {
 
     /**
      * 只替换连接断开导致的暂停通知，保留其它备份通知
+     * 方法名在混淆构建里会变，按签名找，不写死名字
      */
     private void hookSuspendNotification(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             var notificationUtilsClass = XposedHelpers.findClass("com.miui.backup.NotificationUtils", lpparam.classLoader);
-            XposedHelpers.findAndHookMethod(notificationUtilsClass, "d", Context.class, Class.class, Integer.TYPE, new XC_MethodHook() {
-                /**
-                 * 连接断开的暂停通知会误导用户，这里换回当前进度通知
-                 */
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    var reason = ((Integer) param.args[2]).intValue();
-                    if (reason == 11) {
-                        param.setResult(buildCurrentProgressNotification(notificationUtilsClass, (Context) param.args[0], (Class<?>) param.args[1]));
-                    }
-                }
-            });
+            var hooked = ReflectHelp.hookAll(notificationUtilsClass, Notification.class, "buildSuspendNotification",
+                    new Class[]{Context.class, Class.class, Integer.TYPE}, new XC_MethodHook() {
+                        /**
+                         * 连接断开的暂停通知会误导用户，这里换回当前进度通知
+                         */
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                            var reason = ((Integer) param.args[2]).intValue();
+                            if (reason == 11) {
+                                param.setResult(buildCurrentProgressNotification(notificationUtilsClass, (Context) param.args[0], (Class<?>) param.args[1]));
+                            }
+                        }
+                    });
+            if (hooked == 0) {
+                LogHelp.w(TAG, "BackupHook: suspend notification method not found, suspend fix inactive");
+            }
         } catch (Throwable e) {
             logError("BackupHook: hook suspend notification failed", e);
         }
+    }
+
+    /**
+     * NAS运行中通知的标题被原生写死成“正在备份微信记录”，换成通用的智能存储备份标题
+     */
+    private void hookNasWorkingNotification(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            var notificationUtilsClass = XposedHelpers.findClass("com.miui.backup.NotificationUtils", lpparam.classLoader);
+            // 签名兜底由 ReflectHelp 保证只在唯一命中时生效，避免误改其它 Context->Notification 通知
+            var hooked = ReflectHelp.hookAll(notificationUtilsClass, Notification.class, "buildNasAppWorkingNotification",
+                    new Class[]{Context.class}, new XC_MethodHook() {
+                        /**
+                         * 通知构建完成后改标题，同时改掉静态Builder，后续进度刷新才不会又变回微信
+                         */
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                            var notification = (Notification) param.getResult();
+                            var context = (Context) param.args[0];
+                            if (notification == null || context == null) {
+                                return;
+                            }
+                            var title = resolveNasWorkingTitle(context);
+                            if (title == null) {
+                                return;
+                            }
+                            if (notification.extras != null) {
+                                notification.extras.putCharSequence("android.title", title);
+                            }
+                            try {
+                                var builder = findStaticBuilder(notificationUtilsClass);
+                                if (builder != null) {
+                                    XposedHelpers.callMethod(builder, "setContentTitle", title);
+                                }
+                            } catch (Throwable e) {
+                                logError("BackupHook: replace NAS working builder title failed", e);
+                            }
+                            LogHelp.i(TAG, "BackupHook: NAS working notification title replaced with " + title);
+                        }
+                    });
+            if (hooked == 0) {
+                LogHelp.w(TAG, "BackupHook: NAS working notification method not found, title fix inactive");
+            }
+        } catch (Throwable e) {
+            logError("BackupHook: hook NAS working notification failed", e);
+        }
+    }
+
+    /**
+     * 取通知工具类缓存的静态Builder，只在候选唯一时取用
+     */
+    private static Object findStaticBuilder(Class<?> clazz) {
+        var candidates = new ArrayList<Field>();
+        for (var field : clazz.getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers())
+                    && Notification.Builder.class.isAssignableFrom(field.getType())) {
+                candidates.add(field);
+            }
+        }
+        // 出现多个静态Builder就放弃，不猜是哪一个
+        if (candidates.size() != 1) {
+            if (!candidates.isEmpty()) {
+                LogHelp.w(TAG, "BackupHook: static builder is not unique, skip title replace");
+            }
+            return null;
+        }
+        try {
+            var field = candidates.get(0);
+            field.setAccessible(true);
+            return field.get(null);
+        } catch (Throwable e) {
+            logError("BackupHook: read static builder failed", e);
+            return null;
+        }
+    }
+
+    /**
+     * 取备份应用自带的智能存储进度标题，资源缺失时返回null
+     */
+    private static CharSequence resolveNasWorkingTitle(Context context) {
+        var resources = context.getResources();
+        var packageName = context.getPackageName();
+        for (var name : new String[]{"nas_backup_progress_title", "backup_notification_title"}) {
+            var id = resources.getIdentifier(name, "string", packageName);
+            if (id != 0) {
+                return context.getString(id);
+            }
+        }
+        if (!workingTitleMissingWarned) {
+            workingTitleMissingWarned = true;
+            LogHelp.w(TAG, "BackupHook: NAS working title resource not found, title fix inactive");
+        }
+        return null;
     }
 
     /**
@@ -393,7 +488,7 @@ public class BackupHook {
     }
 
     /**
-     * Hook旧版/新版INASTransferService Stub里的取消方法
+     * Hook INASTransferService Stub里的取消方法
      */
     private void hookStubAbortMethods(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
@@ -402,6 +497,52 @@ public class BackupHook {
             hookNoArgMethod(stubClass, "stopNasTransferTask");
         } catch (Throwable e) {
             logError("BackupHook: hook NAS abort stub failed", e);
+        }
+    }
+
+    /**
+     * 设置的备份页通过这个Provider读取已配对的NAS设备，没有设备时整组入口会被隐藏，这里按配置返回模拟设备
+     */
+    private void hookNasDeviceProvider(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            var providerClass = XposedHelpers.findClass("com.miui.backup.provider.BackupNasDeviceProvider", lpparam.classLoader);
+            // query 有两个重写，设置页按是否带 Bundle 分别调用，都要拦
+            var hooked = XposedBridge.hookAllMethods(providerClass, "query", new XC_MethodHook() {
+                /**
+                 * 原生从真实DFS发现结果里读设备列表，模拟设备不在其中，这里直接返回配置里的设备
+                 */
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        // 只拦返回 Cursor 的 query，避免误伤同名重载
+                        var method = param.method;
+                        if (!(method instanceof java.lang.reflect.Method)
+                                || ((java.lang.reflect.Method) method).getReturnType() != android.database.Cursor.class) {
+                            return;
+                        }
+                        var config = ConfigHelp.load();
+                        var deviceId = config.optString("device_id", "");
+                        var deviceName = config.optString("device_name", "");
+                        if (deviceId.isEmpty() || deviceName.isEmpty()) {
+                            return;
+                        }
+                        var cursor = new MatrixCursor(new String[0]);
+                        var extras = new Bundle();
+                        var deviceList = new HashMap<String, String>();
+                        deviceList.put(deviceId, deviceName);
+                        extras.putSerializable("key_device_list", deviceList);
+                        cursor.setExtras(extras);
+                        param.setResult(cursor);
+                    } catch (Throwable e) {
+                        logError("BackupHook: provide NAS device list failed", e);
+                    }
+                }
+            });
+            if (hooked.isEmpty()) {
+                LogHelp.w(TAG, "BackupHook: provider query not found, settings NAS entry inactive");
+            }
+        } catch (Throwable e) {
+            logError("BackupHook: hook NAS device provider failed", e);
         }
     }
 
@@ -426,36 +567,13 @@ public class BackupHook {
      * 复用备份应用自己的通知构建方法，避免返回空通知导致系统notify异常
      */
     private static Notification buildCurrentProgressNotification(Class<?> notificationUtilsClass, Context context, Class<?> targetClass) {
-        try {
-            return (Notification) XposedHelpers.callStaticMethod(notificationUtilsClass, "e", context, targetClass);
-        } catch (Throwable e) {
-            logError("BackupHook: build current progress notification failed", e);
-            return new Notification.Builder(context).setSmallIcon(android.R.drawable.stat_sys_upload_done).build();
+        var notification = (Notification) ReflectHelp.call(notificationUtilsClass, Notification.class, "buildWorkingNotification",
+                new Class[]{Context.class, Class.class}, context, targetClass);
+        if (notification != null) {
+            return notification;
         }
-    }
-
-    /**
-     * 在AIDL上传开始时同步通知进度页当前备份项，恢复列表自动滚动到正在处理的项目
-     */
-    public static void notifyNasItemTaskStart(Object progressListener, String taskId) {
-        if (progressListener == null || taskId == null) {
-            return;
-        }
-        try {
-            var service = findNasTransferService(progressListener);
-            if (service == null) {
-                return;
-            }
-            var taskItem = findTaskItem(service.getClass().getClassLoader(), taskId);
-            if (taskItem == null) {
-                return;
-            }
-            var packageName = (String) readField(taskItem, "packageName");
-            var feature = ((Integer) readField(taskItem, "feature")).intValue();
-            invokeNasItemTaskStart(service, packageName, feature);
-        } catch (Throwable e) {
-            logError("BackupHook: notify NAS item task start failed", e);
-        }
+        logError("BackupHook: build current progress notification failed", new IllegalStateException("no working notification builder"));
+        return new Notification.Builder(context).setSmallIcon(android.R.drawable.stat_sys_upload_done).build();
     }
 
     /**
@@ -514,137 +632,6 @@ public class BackupHook {
     }
 
     /**
-     * 从IFileOperationProgressListener内部类取回外部NASTransferService实例
-     */
-    private static Object findNasTransferService(Object progressListener) throws IllegalAccessException {
-        for (var field : progressListener.getClass().getDeclaredFields()) {
-            field.setAccessible(true);
-            var value = field.get(progressListener);
-            if (value != null && "com.miui.backup.nas.NASTransferService".equals(value.getClass().getName())) {
-                return value;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 根据DFS任务ID从NASBackupDataCenter中找到对应的TaskItem
-     */
-    private static Object findTaskItem(ClassLoader classLoader, String taskId) throws Exception {
-        var dataCenterClass = XposedHelpers.findClass("com.miui.backup.nas.NASBackupDataCenter", classLoader);
-        var dataCenter = getDataCenterInstance(dataCenterClass);
-        if (dataCenter == null) {
-            return null;
-        }
-        var index = getTaskIndex(dataCenter, taskId);
-        if (index < 0) {
-            return null;
-        }
-        return getTaskItem(dataCenter, index);
-    }
-
-    /**
-     * 兼容旧版getInstance和新版混淆后的单例方法
-     */
-    private static Object getDataCenterInstance(Class<?> dataCenterClass) throws Exception {
-        try {
-            return XposedHelpers.callStaticMethod(dataCenterClass, "getInstance");
-        } catch (Throwable ignored) {
-            return XposedHelpers.callStaticMethod(dataCenterClass, "i");
-        }
-    }
-
-    /**
-     * 兼容旧版SafeTaskIdMapGet和新版混淆后的任务ID索引查询方法
-     */
-    private static int getTaskIndex(Object dataCenter, String taskId) throws Exception {
-        for (var methodName : new String[]{"SafeTaskIdMapGet", "b"}) {
-            try {
-                return ((Integer) XposedHelpers.callMethod(dataCenter, methodName, taskId)).intValue();
-            } catch (Throwable ignored) {}
-        }
-        for (var method : dataCenter.getClass().getDeclaredMethods()) {
-            if (isIntMethod(method, String.class)) {
-                method.setAccessible(true);
-                return ((Integer) method.invoke(dataCenter, taskId)).intValue();
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * 兼容旧版getItemByIndexSafe和新版混淆后的TaskItem查询方法
-     */
-    private static Object getTaskItem(Object dataCenter, int index) throws Exception {
-        for (var methodName : new String[]{"getItemByIndexSafe", "j"}) {
-            try {
-                return XposedHelpers.callMethod(dataCenter, methodName, index);
-            } catch (Throwable ignored) {}
-        }
-        for (var method : dataCenter.getClass().getDeclaredMethods()) {
-            if (isTaskItemMethod(method)) {
-                method.setAccessible(true);
-                return method.invoke(dataCenter, index);
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 判断方法是否是单个指定参数并返回int
-     */
-    private static boolean isIntMethod(Method method, Class<?> argType) {
-        var types = method.getParameterTypes();
-        return method.getReturnType() == Integer.TYPE && types.length == 1 && types[0] == argType;
-    }
-
-    /**
-     * 判断方法是否是按索引返回TaskItem
-     */
-    private static boolean isTaskItemMethod(Method method) {
-        var types = method.getParameterTypes();
-        return types.length == 1 && types[0] == Integer.TYPE && "com.miui.backup.bean.TaskItem".equals(method.getReturnType().getName());
-    }
-
-    /**
-     * 调用NASTransferService自己的开始事件广播，让进度页按原逻辑滚动到当前项
-     */
-    private static void invokeNasItemTaskStart(Object service, String packageName, int feature) throws Exception {
-        if (packageName == null) {
-            return;
-        }
-        for (var methodName : new String[]{"notifyItemTaskStart", "n1"}) {
-            try {
-                XposedHelpers.callMethod(service, methodName, packageName, feature);
-                return;
-            } catch (Throwable ignored) {}
-        }
-        for (var method : service.getClass().getDeclaredMethods()) {
-            if (method.getReturnType() == Void.TYPE && isMethod(method, String.class, Integer.TYPE)) {
-                method.setAccessible(true);
-                method.invoke(service, packageName, feature);
-                return;
-            }
-        }
-    }
-
-    /**
-     * 判断方法参数是否完全匹配
-     */
-    private static boolean isMethod(Method method, Class<?>... expectedTypes) {
-        var types = method.getParameterTypes();
-        if (types.length != expectedTypes.length) {
-            return false;
-        }
-        for (var i = 0; i < types.length; i++) {
-            if (types[i] != expectedTypes[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
      * 读取对象字段，优先按名称读取，避免依赖字段顺序
      */
     private static Object readField(Object instance, String fieldName) throws Exception {
@@ -694,6 +681,9 @@ public class BackupHook {
      */
     private static void killCurrentProcessSoon() {
         runAsync("close", new Runnable() {
+            /**
+             * 稍等任务关闭请求生效后结束小米备份进程
+             */
             @Override
             public void run() {
                 try {

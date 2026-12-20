@@ -43,8 +43,17 @@ public class WebdavFileHelp {
             if (sClient != null) return sClient;
             var trustAllCerts = new javax.net.ssl.TrustManager[]{
                 new javax.net.ssl.X509TrustManager() {
+                    /**
+                     * 客户端证书校验直接放行
+                     */
                     public void checkClientTrusted(java.security.cert.X509Certificate[] c, String a) {}
+                    /**
+                     * 服务端证书校验直接放行，兼容内网自签名证书
+                     */
                     public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a) {}
+                    /**
+                     * 不提供任何受信任的颁发者
+                     */
                     public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
                 }
             };
@@ -248,13 +257,6 @@ public class WebdavFileHelp {
         }
     }
 
-    /** 删除远端单个文件（WebDAV DELETE） */
-    public static void deleteFile(String remotePath) throws Exception {
-        var url = baseUrl() + remotePath;
-        var request = newRequest(url).method("DELETE", null).build();
-        try (var resp = getClient().newCall(request).execute()) {}
-    }
-
     // ========== 上传 ==========
 
     /** 上传本地文件到WebDAV（无进度回调） */
@@ -293,9 +295,9 @@ public class WebdavFileHelp {
                 // 必须消费response body，否则OkHttp关闭连接时会抛出EIO异常
                 if (resp.body() != null) resp.body().string();
                 if (code >= 200 && code < 300) {
-                    notifyFinish(progressListener, taskId, 0, "success");
+                    ProgressCallbackHelp.notifyFinish(progressListener, taskId, 0, "success");
                 } else {
-                    notifyFinish(progressListener, taskId, -1, "HTTP " + code);
+                    ProgressCallbackHelp.notifyFinish(progressListener, taskId, -1, "HTTP " + code);
                 }
             }
         }
@@ -308,6 +310,9 @@ public class WebdavFileHelp {
         private final Object listener;
         private final String taskId;
 
+        /**
+         * 绑定要上传的输入流、总长度和进度回调
+         */
         ProgressRequestBody(java.io.InputStream is, long totalSize, Object listener, String taskId) {
             this.inputStream = is;
             this.totalSize = totalSize;
@@ -315,12 +320,21 @@ public class WebdavFileHelp {
             this.taskId = taskId;
         }
 
+        /**
+         * 上传统一使用二进制流类型
+         */
         @Override
         public MediaType contentType() { return MediaType.parse("application/octet-stream"); }
 
+        /**
+         * 请求体长度取传入的总长度
+         */
         @Override
         public long contentLength() { return totalSize; }
 
+        /**
+         * 边读输入流边写入请求体并按节奏回调进度
+         */
         @Override
         public void writeTo(okio.BufferedSink sink) throws java.io.IOException {
             // try-with-resources保证okio.Source关闭（它关闭会连带关闭底层inputStream）
@@ -336,7 +350,7 @@ public class WebdavFileHelp {
                     if (listener != null && (now - lastReportTime >= 200 || totalWritten == totalSize)) {
                         lastReportTime = now;
                         // IFileOperationProgressListener.onProgress
-                        notifyProgress(listener, taskId, totalWritten, totalSize);
+                        ProgressCallbackHelp.notifyProgress(listener, taskId, totalWritten, totalSize);
                     }
                 }
             }
@@ -376,44 +390,5 @@ public class WebdavFileHelp {
             total += len;
         }
         return total;
-    }
-
-    /** IFileOperationProgressListener回调：通知进度 */
-    private static void notifyProgress(Object listener, String taskId, long current, long total) {
-        if (listener == null) return;
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        invokeProgress(listener, "D0", new Class[]{String.class, long.class, long.class}, taskId, current, total);
-    }
-
-    /** IFileOperationProgressListener回调：通知完成 */
-    private static void notifyFinish(Object listener, String taskId, int code, String msg) {
-        if (listener == null) return;
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        msg = ProgressCallbackHelp.safeString(msg);
-        invokeProgress(listener, "l0", new Class[]{String.class, int.class, String.class}, taskId, code, msg);
-    }
-
-    /** 兼容新版混淆名和旧版明文名，按参数签名兜底查找回调方法 */
-    private static void invokeProgress(Object listener, String method, Class<?>[] types, Object... args) {
-        try {
-            listener.getClass().getMethod(method, types).invoke(listener, args);
-        } catch (Exception e) {
-            try {
-                for (var m : listener.getClass().getMethods()) {
-                    if (m.getParameterCount() != types.length || m.getReturnType() != void.class) continue;
-                    var matched = true;
-                    for (var i = 0; i < types.length; i++) {
-                        if (m.getParameterTypes()[i] != types[i]) {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if (matched) {
-                        m.invoke(listener, args);
-                        return;
-                    }
-                }
-            } catch (Exception ignored) {}
-        }
     }
 }

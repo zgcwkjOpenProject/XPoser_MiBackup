@@ -230,7 +230,7 @@ public class AIDLHook {
     }
 
     /**
-     * 按参数签名分发AIDL方法，同时兼容旧版可读方法名和新版混淆方法名
+     * 按参数签名分发AIDL方法，同签名的方法再按接口方法名区分
      */
     private Object handleAidlMethod(Method method, Object[] args, XC_LoadPackage.LoadPackageParam lpparam) {
         var name = method.getName();
@@ -238,7 +238,7 @@ public class AIDLHook {
             return mockBinder;
         }
         if (matches(method, String.class, byName("IConnectionListener"))) {
-            mockConnect(args, lpparam);
+            mockConnect(args);
             return null;
         }
         if (matches(method, String.class)) {
@@ -268,15 +268,12 @@ public class AIDLHook {
             return null;
         }
         if (matches(method, String.class, String.class, ParcelFileDescriptor.class, String.class, Long.TYPE, byName("IFileOperationProgressListener"), Integer.TYPE)) {
-            if ("w1".equals(name) || "upload".equals(name)) {
-                mockUpload(args, lpparam);
+            // 下载与上传同签名，只按AIDL接口方法名区分，其余一律按上传处理
+            if ("G0".equals(name)) {
+                mockDownload(args);
                 return null;
             }
-            if ("G0".equals(name) || "download".equals(name)) {
-                mockDownload(args, lpparam);
-                return null;
-            }
-            mockUpload(args, lpparam);
+            mockUpload(args);
             return null;
         }
         if (matches(method, String.class, String.class, String.class, String.class, byName("IFileOperationProgressListener"))) {
@@ -300,21 +297,24 @@ public class AIDLHook {
     /**
      * 模拟DFS连接调用，并把耗时连接测试放到后台线程
      */
-    private void mockConnect(Object[] args, final XC_LoadPackage.LoadPackageParam lpparam) {
+    private void mockConnect(Object[] args) {
         var deviceId = (String) args[0];
         var listener = args[1];
         runAsync("connect", new Runnable() {
+            /**
+             * 在后台线程完成连接测试并回调结果
+             */
             @Override
             public final void run() {
-                AIDLHook.this.sendMockConnectResult(listener, deviceId, lpparam);
+                AIDLHook.this.sendMockConnectResult(listener, deviceId);
             }
         });
     }
 
     /**
-     * 模拟DFS连接结果，并在连接成功后初始化备份应用内部DFS状态
+     * 模拟DFS连接结果；连接成功后备份应用会在自己的连接回调里维护内部状态，模块不再插手
      */
-    private void sendMockConnectResult(Object listener, String deviceId, XC_LoadPackage.LoadPackageParam lpparam) {
+    private void sendMockConnectResult(Object listener, String deviceId) {
         try {
             var connected = CloudFileHelp.testConnection();
             if (listener != null) {
@@ -325,8 +325,7 @@ public class AIDLHook {
                 }
             }
             if (connected) {
-                ensureDfsServiceReady(deviceId, lpparam);
-                keepDfsConnected(lpparam);
+                prepareDfsRestore();
             }
         } catch (Exception e) {
             logError("mock connect failed", e);
@@ -339,6 +338,9 @@ public class AIDLHook {
     private void mockGetDeviceList(Object[] args, final XC_LoadPackage.LoadPackageParam lpparam) {
         var receiver = args[1];
         runAsync("device-list", new Runnable() {
+            /**
+             * 在后台线程回设备列表
+             */
             @Override
             public final void run() {
                 AIDLHook.this.sendMockDeviceList(receiver, lpparam);
@@ -357,7 +359,6 @@ public class AIDLHook {
                 list.add(createDeviceInfo(lpparam));
                 bundle.putParcelableArrayList(KEY_DATA, list);
                 invokeReceiverSend(receiver, 0, bundle);
-                ensureDfsServiceReady(getMockDeviceId(), lpparam);
             } catch (Exception e) {
                 logError("mock getDeviceList failed", e);
             }
@@ -370,6 +371,9 @@ public class AIDLHook {
     private void mockDeviceStateListener(Object[] args, final XC_LoadPackage.LoadPackageParam lpparam) {
         var listener = args.length == 1 ? args[0] : args[1];
         runAsync("device-state", new Runnable() {
+            /**
+             * 在后台线程回设备在线状态
+             */
             @Override
             public final void run() {
                 AIDLHook.this.sendMockDeviceState(listener, lpparam);
@@ -378,13 +382,12 @@ public class AIDLHook {
     }
 
     /**
-     * 发送模拟设备在线回调，并补齐内部DFS初始化
+     * 发送模拟设备在线回调
      */
     private void sendMockDeviceState(Object listener, XC_LoadPackage.LoadPackageParam lpparam) {
         if (listener != null) {
             try {
-                invokeDeviceState(listener, "K", createDeviceInfo(lpparam));
-                ensureDfsServiceReady(getMockDeviceId(), lpparam);
+                invokeDeviceState(listener, createDeviceInfo(lpparam));
             } catch (Exception e) {
                 logError("mock device state failed", e);
             }
@@ -398,6 +401,9 @@ public class AIDLHook {
         var remotePath = (String) args[1];
         var receiver = args[2];
         runAsync("list", new Runnable() {
+            /**
+             * 在后台线程回目录列表
+             */
             @Override
             public final void run() {
                 AIDLHook.this.sendMockList(remotePath, receiver, lpparam);
@@ -442,9 +448,9 @@ public class AIDLHook {
     }
 
     /**
-     * 模拟上传文件调用，新版w1和旧版upload同签名方法都会走这里
+     * 模拟上传文件调用，与下载同签名，按接口方法名分流后其余都按上传处理
      */
-    private void mockUpload(Object[] args, XC_LoadPackage.LoadPackageParam lpparam) {
+    private void mockUpload(Object[] args) {
         var taskId = (String) args[1];
         var pfd = (ParcelFileDescriptor) args[2];
         var aidlPath = (String) args[3];
@@ -458,7 +464,7 @@ public class AIDLHook {
              */
             @Override
             public final void run() {
-                AIDLHook.this.runMockUpload(pfd, aidlPath, listener, taskId, lpparam);
+                AIDLHook.this.runMockUpload(pfd, aidlPath, listener, taskId);
             }
         });
     }
@@ -466,11 +472,9 @@ public class AIDLHook {
     /**
      * 执行上传并保证文件描述符最终关闭
      */
-    private void runMockUpload(ParcelFileDescriptor pfd, String aidlPath, Object listener, String taskId, XC_LoadPackage.LoadPackageParam lpparam) {
+    private void runMockUpload(ParcelFileDescriptor pfd, String aidlPath, Object listener, String taskId) {
         try {
-            keepDfsConnected(lpparam);
             uploadViaFd(pfd, aidlPath, listener, taskId);
-            keepDfsConnected(lpparam);
         } catch (Exception e) {
             logError("mock upload failed", e);
             notifyProgressFinish(listener, taskId, -1, e.getMessage());
@@ -483,9 +487,9 @@ public class AIDLHook {
     }
 
     /**
-     * 模拟下载文件调用，新版G0和旧版download同签名方法都会走这里
+     * 模拟下载文件调用，对应接口方法G0
      */
-    private void mockDownload(Object[] args, XC_LoadPackage.LoadPackageParam lpparam) {
+    private void mockDownload(Object[] args) {
         var taskId = (String) args[1];
         var pfd = (ParcelFileDescriptor) args[2];
         var aidlPath = (String) args[3];
@@ -496,9 +500,12 @@ public class AIDLHook {
             return;
         }
         runAsync("download", new Runnable() {
+            /**
+             * 在后台线程执行下载
+             */
             @Override
             public final void run() {
-                AIDLHook.this.runMockDownload(taskId, aidlPath, startPos, flags, pfd, listener, lpparam);
+                AIDLHook.this.runMockDownload(taskId, aidlPath, startPos, flags, pfd, listener);
             }
         });
     }
@@ -506,12 +513,10 @@ public class AIDLHook {
     /**
      * 执行下载并把完成或失败状态回调给小米备份
      */
-    private void runMockDownload(String taskId, String aidlPath, long startPos, int flags, ParcelFileDescriptor pfd, Object listener, XC_LoadPackage.LoadPackageParam lpparam) {
+    private void runMockDownload(String taskId, String aidlPath, long startPos, int flags, ParcelFileDescriptor pfd, Object listener) {
         try {
             BackupHook.clearActiveBackupDirs();
-            keepDfsConnected(lpparam);
             downloadViaFd(aidlPath, pfd, taskId);
-            keepDfsConnected(lpparam);
             notifyProgressFinish(listener, taskId, 0, "success");
         } catch (Exception e) {
             logError("mock download failed: path=" + aidlPath + ", start=" + startPos + ", flags=" + flags, e);
@@ -530,6 +535,9 @@ public class AIDLHook {
     private void mockExists(Object[] args) {
         var receiver = args[2];
         runAsync("exists", new Runnable() {
+            /**
+             * 在后台线程回存在性检查结果
+             */
             @Override
             public final void run() {
                 AIDLHook.this.sendMockExists(receiver);
@@ -558,6 +566,9 @@ public class AIDLHook {
     private void mockGetSharePathInfo(Object[] args, final XC_LoadPackage.LoadPackageParam lpparam) {
         var receiver = args[1];
         runAsync("share-path", new Runnable() {
+            /**
+             * 在后台线程回共享路径信息
+             */
             @Override
             public final void run() {
                 AIDLHook.this.sendMockSharePathInfo(receiver, lpparam);
@@ -583,12 +594,12 @@ public class AIDLHook {
     }
 
     /**
-     * 处理exists、list以及其他带ResultReceiver的两路径调用
+     * 处理exists、list以及其他带ResultReceiver的两路径调用，按AIDL接口方法名区分
      */
     private void handleResultReceiverMethod(String name, Object[] args, XC_LoadPackage.LoadPackageParam lpparam) {
-        if ("i0".equals(name) || "list".equals(name)) {
+        if ("i0".equals(name)) {
             mockList(args, lpparam);
-        } else if ("f0".equals(name) || "exists".equals(name)) {
+        } else if ("f0".equals(name)) {
             mockExists(args);
         } else {
             mockSimpleOk(args, name);
@@ -601,6 +612,9 @@ public class AIDLHook {
     private void mockSimpleOk(Object[] args, final String operation) {
         var receiver = args[2];
         runAsync("simple-ok", new Runnable() {
+            /**
+             * 在后台线程回成功结果
+             */
             @Override
             public final void run() {
                 AIDLHook.this.sendSimpleOk(receiver, operation);
@@ -923,7 +937,6 @@ public class AIDLHook {
             }
             CloudFileHelp.uploadWithProgress(localFile.getAbsolutePath(), listener, remoteDir, taskId);
             if (isBackupEndFile(fileName)) {
-                uploadLocalDescriptorIfPresent(localFile.getParentFile(), remoteDir);
                 CloudFileHelp.cleanupOldBackups();
                 BackupHook.clearActiveBackupDirs();
             }
@@ -943,28 +956,10 @@ public class AIDLHook {
     }
 
     /**
-     * 自动备份完成时补传本地备份描述文件
-     */
-    private static void uploadLocalDescriptorIfPresent(File backupDir, String remoteDir) {
-        if (backupDir == null || remoteDir == null || remoteDir.isEmpty()) {
-            return;
-        }
-        var descriptFile = new File(backupDir, "descript.xml");
-        if (!descriptFile.exists() || !descriptFile.isFile()) {
-            return;
-        }
-        var result = CloudFileHelp.upload(descriptFile.getAbsolutePath(), remoteDir);
-        if (result != null && result.startsWith("ERROR:")) {
-            logError("upload local descript.xml failed", new IllegalStateException(result));
-        }
-    }
-
-    /**
      * 提前通知小米备份当前任务已开始，避免本地临时文件阶段列表没有焦点
      */
     private static void notifyProgressStart(Object listener, String taskId) {
-        invokeProgress(listener, "Y0", new Class[]{String.class}, ProgressCallbackHelp.safeString(taskId));
-        BackupHook.notifyNasItemTaskStart(listener, taskId);
+        ProgressCallbackHelp.notifyStart(listener, taskId);
     }
 
     /**
@@ -1011,212 +1006,28 @@ public class AIDLHook {
     }
 
     /**
-     * 触发备份应用自己的DFS服务初始化，补齐deviceId和PathInfo
+     * 连接成功后，把云端的descript.xml预下载到备份应用读取恢复列表用的临时目录
+     * 连接状态、客户端、PathInfo都由备份应用在连接回调里自己维护，这里不碰它的内部字段
      */
-    private void ensureDfsServiceReady(String deviceId, XC_LoadPackage.LoadPackageParam lpparam) {
+    private static void prepareDfsRestore() {
         try {
-            var serviceClass = XposedHelpers.findClass("com.miui.backup.dfs.DistFileClientService", lpparam.classLoader);
-            var instance = getDfsServiceInstance(serviceClass);
-            if (instance == null) {
-                LogHelp.e(TAG, "ensureDfsServiceReady failed: DistFileClientService instance is null");
+            var deviceId = getMockDeviceId();
+            if (deviceId == null || deviceId.isEmpty()) {
                 return;
             }
-            setDfsDeviceId(serviceClass, instance, deviceId);
-            keepDfsConnected(serviceClass, instance);
-            ensureDistFileClient(serviceClass, instance, deviceId, lpparam);
-            ensureDfsTempPath(serviceClass, instance, deviceId);
-            ensureDfsDeviceInfo(serviceClass, instance, lpparam);
-            ensureRestoreDescriptors(serviceClass, instance);
-            startDfsInit(serviceClass, instance);
-        } catch (Exception e) {
-            logError("ensureDfsServiceReady failed", e);
-        }
-    }
-
-    /**
-     * 让备份应用内部DFS服务保持已连接状态，避免误入断开暂停分支
-     */
-    private void keepDfsConnected(XC_LoadPackage.LoadPackageParam lpparam) {
-        try {
-            var serviceClass = XposedHelpers.findClass("com.miui.backup.dfs.DistFileClientService", lpparam.classLoader);
-            var instance = getDfsServiceInstance(serviceClass);
-            if (instance != null) {
-                keepDfsConnected(serviceClass, instance);
+            var tempPath = LocalBackupFileHelp.TEMP_BACKUP_ROOT + deviceId;
+            var tempDir = new File(tempPath);
+            if (!tempDir.exists() && !tempDir.mkdirs()) {
+                logError("create restore temp dir failed", new IllegalStateException(tempPath));
+                return;
+            }
+            var result = CloudFileHelp.listAndDownloadXml(tempPath);
+            if (result != null && result.startsWith("ERROR:")) {
+                throw new IllegalStateException(result);
             }
         } catch (Exception e) {
-            logError("keepDfsConnected failed", e);
+            logError("prepareDfsRestore failed", e);
         }
-    }
-
-    /**
-     * 通过字段类型兼容新版混淆名和旧版明文字段名
-     */
-    private static void keepDfsConnected(Class<?> serviceClass, Object instance) throws Exception {
-        for (var field : serviceClass.getDeclaredFields()) {
-            field.setAccessible(true);
-            if (field.getType() == Boolean.TYPE) {
-                field.setBoolean(instance, true);
-            } else if (field.getType() == Integer.TYPE && ("f1750e".equals(field.getName()) || "mConnectType".equals(field.getName()))) {
-                field.setInt(instance, 0);
-            }
-        }
-    }
-
-    /**
-     * 旧版备份会直接读取DistFileClientService.mDistFileClient，这里补齐SDK自己的客户端实例
-     */
-    private static void ensureDistFileClient(Class<?> serviceClass, Object instance, String deviceId, XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
-        var field = findFieldByTypeName(serviceClass, "com.xiaomi.dist.file.client.kit.manager.IDistFileClient");
-        if (field == null) {
-            return;
-        }
-        field.setAccessible(true);
-        if (field.get(instance) != null) {
-            return;
-        }
-        var implClass = XposedHelpers.findClass("com.xiaomi.dist.file.client.kit.manager.DistFileClientImpl", lpparam.classLoader);
-        var constructor = implClass.getConstructor(String.class);
-        field.set(instance, constructor.newInstance(deviceId));
-    }
-
-    /**
-     * 旧版恢复列表会同步检查mTempPath，这里直接补齐它要解析的本地临时目录
-     */
-    private static void ensureDfsTempPath(Class<?> serviceClass, Object instance, String deviceId) throws Exception {
-        var field = findFieldByName(serviceClass, "mTempPath");
-        if (field == null) {
-            return;
-        }
-        field.setAccessible(true);
-        var tempPath = LocalBackupFileHelp.TEMP_BACKUP_ROOT + deviceId;
-        field.set(instance, tempPath);
-        var tempDir = new File(tempPath);
-        if (!tempDir.exists() && !tempDir.mkdirs()) {
-            logError("create restore temp dir failed", new IllegalStateException(tempPath));
-        }
-    }
-
-    /**
-     * 旧版恢复列表会同步检查mDeviceInfo，这里补齐共享路径信息避免页面直接返回空列表
-     */
-    private static void ensureDfsDeviceInfo(Class<?> serviceClass, Object instance, XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
-        var field = findFieldByTypeName(serviceClass, "com.xiaomi.dist.file.client.common.model.PathInfo");
-        if (field == null) {
-            return;
-        }
-        field.setAccessible(true);
-        if (field.get(instance) == null) {
-            field.set(instance, createPathInfo(lpparam));
-        }
-    }
-
-    /**
-     * 把云端descript.xml预下载到备份应用自己的临时目录，恢复列表仍走原生BackupDescriptor解析
-     */
-    private static void ensureRestoreDescriptors(Class<?> serviceClass, Object instance) throws Exception {
-        var field = findFieldByName(serviceClass, "mTempPath");
-        if (field == null) {
-            return;
-        }
-        field.setAccessible(true);
-        var tempPath = (String) field.get(instance);
-        if (tempPath == null || tempPath.isEmpty()) {
-            return;
-        }
-        var result = CloudFileHelp.listAndDownloadXml(tempPath);
-        if (result != null && result.startsWith("ERROR:")) {
-            throw new IllegalStateException(result);
-        }
-    }
-
-    /**
-     * 按字段类型名查找字段，兼容旧版明文字段名和新版混淆字段名
-     */
-    private static java.lang.reflect.Field findFieldByTypeName(Class<?> clazz, String typeName) {
-        var current = clazz;
-        while (current != null) {
-            for (var field : current.getDeclaredFields()) {
-                if (typeName.equals(field.getType().getName())) {
-                    return field;
-                }
-            }
-            current = current.getSuperclass();
-        }
-        return null;
-    }
-
-    /**
-     * 按字段名查找字段，只用于旧版公开明文字段
-     */
-    private static java.lang.reflect.Field findFieldByName(Class<?> clazz, String name) {
-        var current = clazz;
-        while (current != null) {
-            try {
-                return current.getDeclaredField(name);
-            } catch (NoSuchFieldException ignored) {
-                current = current.getSuperclass();
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 同时兼容新版混淆单例n()和旧版可读getInstance()
-     */
-    private static Object getDfsServiceInstance(Class<?> serviceClass) throws Exception {
-        for (var methodName : new String[]{"n", "getInstance"}) {
-            try {
-                var method = serviceClass.getDeclaredMethod(methodName, new Class[0]);
-                method.setAccessible(true);
-                return method.invoke(null, new Object[0]);
-            } catch (NoSuchMethodException ignored) {
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 设置备份应用内部DFS服务持有的设备ID
-     */
-    private static void setDfsDeviceId(Class<?> serviceClass, Object instance, String deviceId) throws Exception {
-        if (deviceId == null || deviceId.isEmpty()) {
-            throw new IllegalArgumentException("deviceId is empty");
-        }
-        for (var methodName : new String[]{"I", "setDeviceId"}) {
-            try {
-                var method = serviceClass.getDeclaredMethod(methodName, String.class);
-                method.setAccessible(true);
-                method.invoke(instance, deviceId);
-                return;
-            } catch (NoSuchMethodException ignored) {
-            }
-        }
-        for (var field : serviceClass.getDeclaredFields()) {
-            if (field.getType() == String.class) {
-                field.setAccessible(true);
-                if (field.get(instance) == null) {
-                    field.set(instance, deviceId);
-                    return;
-                }
-            }
-        }
-        throw new NoSuchMethodException("No DistFileClientService deviceId setter found");
-    }
-
-    /**
-     * 启动小米自己的DFS初始化流程，让它正常创建IDistFileClient和PathInfo
-     */
-    private static void startDfsInit(Class<?> serviceClass, Object instance) throws Exception {
-        for (var methodName : new String[]{"r", "initDistFileClientService"}) {
-            try {
-                var method = serviceClass.getDeclaredMethod(methodName, new Class[0]);
-                method.setAccessible(true);
-                method.invoke(instance, new Object[0]);
-                return;
-            } catch (NoSuchMethodException ignored) {
-            }
-        }
-        throw new NoSuchMethodException("No DistFileClientService init method found");
     }
 
     /**
@@ -1270,51 +1081,38 @@ public class AIDLHook {
     }
 
     /**
-     * 调用DFS连接监听器，兼容新旧方法名和不同参数数量
+     * 调用DFS连接监听器，按SDK接口IConnectionListener上声明的回调方法回传结果
+     * 成功回调只有deviceId，失败回调带错误码，监听器不是该接口时记日志返回
      */
     private void invokeConnection(Object listener, String deviceId, int code, boolean success) {
-        var methodNames = success ? new String[]{"D1", "onSuccess"} : new String[]{"o1", "X", "onFailed"};
-        for (var methodName : methodNames) {
-            try {
-                var method = listener.getClass().getMethod(methodName, String.class, Integer.TYPE);
-                method.invoke(listener, deviceId, Integer.valueOf(code));
-                return;
-            } catch (Exception e) {
-                try {
-                    var method2 = listener.getClass().getMethod(methodName, String.class);
-                    method2.invoke(listener, deviceId);
-                    return;
-                } catch (Exception e2) {
-                    try {
-                        var method3 = listener.getClass().getMethod(methodName, new Class[0]);
-                        method3.invoke(listener, new Object[0]);
-                        return;
-                    } catch (Exception e3) {
-                    }
-                }
-            }
+        if (listener == null) {
+            return;
         }
-        LogHelp.e(TAG, "invokeConnection failed: no callback method matched, success=" + success);
+        try {
+            var interfaceClass = XposedHelpers.findClass("com.xiaomi.dist.file.client.common.IConnectionListener", listener.getClass().getClassLoader());
+            var name = success ? "D1" : "o1";
+            var paramTypes = success ? new Class<?>[]{String.class} : new Class<?>[]{String.class, Integer.TYPE};
+            var args = success ? new Object[]{deviceId} : new Object[]{deviceId, Integer.valueOf(code)};
+            var method = interfaceClass.getMethod(name, paramTypes);
+            method.invoke(listener, args);
+        } catch (Exception e) {
+            logError("invokeConnection failed, success=" + success, e);
+        }
     }
 
     /**
-     * 调用IDeviceStateListener在线回调，兼容旧版可读名和新版混淆名
+     * 调用IDeviceStateListener在线回调，接口方法名是混淆名K
+     * 三个回调参数类型相同，只能按接口方法名区分
      */
-    private void invokeDeviceState(Object listener, String methodName, Parcelable deviceInfo) {
+    private void invokeDeviceState(Object listener, Parcelable deviceInfo) {
+        if (listener == null) {
+            LogHelp.w(TAG, "invokeDeviceState skipped: listener is null");
+            return;
+        }
         try {
-            for (var method : listener.getClass().getMethods()) {
-                if (method.getName().equals(methodName) && method.getParameterCount() == 1) {
-                    method.invoke(listener, deviceInfo);
-                    return;
-                }
-            }
-            for (var method2 : listener.getClass().getMethods()) {
-                if (method2.getParameterCount() == 1 && method2.getParameterTypes()[0].getName().endsWith(".DeviceInfo") && method2.getReturnType() == Void.TYPE) {
-                    method2.invoke(listener, deviceInfo);
-                    return;
-                }
-            }
-            LogHelp.e(TAG, "invokeDeviceState failed: no callback method matched");
+            var interfaceClass = XposedHelpers.findClass("com.xiaomi.dist.file.client.common.IDeviceStateListener", listener.getClass().getClassLoader());
+            var method = interfaceClass.getMethod("K", deviceInfo.getClass());
+            method.invoke(listener, deviceInfo);
         } catch (Exception e) {
             logError("invokeDeviceState failed", e);
         }
@@ -1336,49 +1134,10 @@ public class AIDLHook {
     }
 
     /**
-     * 先按可读名调用进度回调，再按签名匹配混淆版本
-     */
-    private static void invokeProgress(Object obj, String method, Class<?>[] types, Object... args) {
-        if (obj == null) {
-            return;
-        }
-        args = ProgressCallbackHelp.sanitizeStringArgs(types, args);
-        try {
-            obj.getClass().getMethod(method, types).invoke(obj, args);
-        } catch (Exception e) {
-            try {
-                for (var m : obj.getClass().getMethods()) {
-                    if (m.getParameterCount() == types.length) {
-                        var match = true;
-                        var i = 0;
-                        while (true) {
-                            if (i >= types.length) {
-                                break;
-                            }
-                            if (!m.getParameterTypes()[i].equals(types[i])) {
-                                match = false;
-                                break;
-                            }
-                            i++;
-                        }
-                        if (match && m.getReturnType().equals(Void.TYPE)) {
-                            m.invoke(obj, args);
-                            return;
-                        }
-                    }
-                }
-            } catch (Exception e2) {
-                logError("invokeProgress fallback failed", e2);
-            }
-        }
-    }
-
-    /**
      * 通知单个文件传输完成或失败
      */
     private static void notifyProgressFinish(Object listener, String taskId, int code, String msg) {
-        invokeProgress(listener, "l0", new Class[]{String.class, Integer.TYPE, String.class},
-            ProgressCallbackHelp.safeString(taskId), Integer.valueOf(code), ProgressCallbackHelp.safeString(msg));
+        ProgressCallbackHelp.notifyFinish(listener, taskId, code, msg);
     }
 
     /**

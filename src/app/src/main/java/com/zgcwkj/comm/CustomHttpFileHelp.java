@@ -41,13 +41,31 @@ public class CustomHttpFileHelp {
     private static final String MODULE_PACKAGE = "com.zgcwkj.xpmibackup";
     private static final int BUFFER_SIZE = 1048576;
     private static final MediaType OCTET_STREAM = MediaType.parse("application/octet-stream");
+    /**
+     * 读不到模块资源时使用的最短兜底脚本
+     */
+    private static final String FALLBACK_DEFAULT_SCRIPT = "function testConnection(ctx){return false;}\n";
 
     private static volatile OkHttpClient sClient;
 
     private static volatile String sDefaultScript;
     // 已编译脚本缓存：脚本内容不变时复用编译结果，避免每个文件/分片都重新解析
-    private static volatile String sCachedScriptText;
-    private static volatile Script sCachedScript;
+    private static volatile ScriptCache sScriptCache;
+    private static volatile boolean defaultScriptFallbackWarned;
+
+    /** 脚本文本与编译结果快照，保证两者成对更新 */
+    private static class ScriptCache {
+        final String text;
+        final Script script;
+
+        /**
+         * 保存脚本文本和对应的编译结果
+         */
+        ScriptCache(String text, Script script) {
+            this.text = text;
+            this.script = script;
+        }
+    }
     private static final ThreadLocal<UploadContext> sUploadContext = new ThreadLocal<>();
     private static final ThreadLocal<DownloadContext> sDownloadContext = new ThreadLocal<>();
 
@@ -64,7 +82,16 @@ public class CustomHttpFileHelp {
         }
         synchronized (CustomHttpFileHelp.class) {
             if (sDefaultScript == null) {
-                sDefaultScript = readDefaultScript(context);
+                var loaded = readDefaultScript(context);
+                if (loaded == null) {
+                    if (!defaultScriptFallbackWarned) {
+                        defaultScriptFallbackWarned = true;
+                        LogHelp.w(TAG, "default custom script unavailable, using fallback script");
+                    }
+                    // 无Context或读取失败时返回兜底脚本但不写入缓存，避免污染后续正常加载
+                    return FALLBACK_DEFAULT_SCRIPT;
+                }
+                sDefaultScript = loaded;
             }
             return sDefaultScript;
         }
@@ -131,7 +158,7 @@ public class CustomHttpFileHelp {
     public static void uploadWithProgress(String localPath, Object progressListener, String remoteDir, String taskId) throws Exception {
         var localFile = new File(localPath);
         uploadFile(localFile, remoteDir, progressListener, taskId);
-        notifyFinish(progressListener, taskId, 0, "success");
+        ProgressCallbackHelp.notifyFinish(progressListener, taskId, 0, "success");
     }
 
     /** 下载单个普通文件，manifest合并由CloudFileHelp统一处理 */
@@ -230,19 +257,25 @@ public class CustomHttpFileHelp {
         var body = streamBody != null ? streamBody : bodyFromSpec(spec);
         builder.method(method, methodAllowsRequestBody(method) ? body : null);
         var response = getClient().newCall(builder.build()).execute();
-        var result = new ScriptResponse();
-        result.code = response.code();
-        result.response = response;
-        result.headers = new LinkedHashMap<>();
-        for (var name : response.headers().names()) {
-            result.headers.put(name, response.header(name, ""));
+        try {
+            var result = new ScriptResponse();
+            result.code = response.code();
+            result.response = response;
+            result.headers = new LinkedHashMap<>();
+            for (var name : response.headers().names()) {
+                result.headers.put(name, response.header(name, ""));
+            }
+            if (readBody && response.body() != null) {
+                result.body = response.body().string();
+                response.close();
+                result.response = null;
+            }
+            return result;
+        } catch (Exception e) {
+            // 读取响应失败时确保关闭底层连接
+            try { response.close(); } catch (Exception ignored) {}
+            throw e;
         }
-        if (readBody && response.body() != null) {
-            result.body = response.body().string();
-            response.close();
-            result.response = null;
-        }
-        return result;
     }
 
     /** 将脚本返回的字符串body转换成OkHttp RequestBody */
@@ -463,6 +496,9 @@ public class CustomHttpFileHelp {
     private static void installUtilityFunctions(Scriptable scope) {
         // 脚本内的原始HTTP请求入口
         ScriptableObject.putProperty(scope, "httpRequest", new BaseFunction() {
+            /**
+             * 按脚本给的请求描述发一次HTTP请求并返回状态码、响应体和响应头
+             */
             @Override
             public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
                 try {
@@ -473,7 +509,12 @@ public class CustomHttpFileHelp {
                     var streamBody = Boolean.TRUE.equals(spec.streamFile) ? currentUploadBody() : null;
                     var readBody = spec.readBody == null || spec.readBody;
                     var response = execute(spec, streamBody, readBody);
-                    return responseToScriptObject(scope, response);
+                    try {
+                        return responseToScriptObject(scope, response);
+                    } finally {
+                        // readBody=false 时响应体没读，必须关闭连接
+                        closeQuietly(response);
+                    }
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
@@ -481,6 +522,9 @@ public class CustomHttpFileHelp {
         });
         // 脚本内把文本编码成Base64
         ScriptableObject.putProperty(scope, "base64Encode", new BaseFunction() {
+            /**
+             * 把脚本文本编码成Base64
+             */
             @Override
             public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
                 return base64EncodeText(args.length > 0 ? Context.toString(args[0]) : "");
@@ -488,6 +532,9 @@ public class CustomHttpFileHelp {
         });
         // 脚本内把Base64解码回UTF-8文本
         ScriptableObject.putProperty(scope, "base64Decode", new BaseFunction() {
+            /**
+             * 把Base64文本解码回UTF-8文本
+             */
             @Override
             public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
                 return base64DecodeText(args.length > 0 ? Context.toString(args[0]) : "");
@@ -495,6 +542,9 @@ public class CustomHttpFileHelp {
         });
         // 脚本内计算任意算法的十六进制摘要
         ScriptableObject.putProperty(scope, "hashHex", new BaseFunction() {
+            /**
+             * 计算文本的十六进制摘要
+             */
             @Override
             public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
                 var algorithm = args.length > 0 ? Context.toString(args[0]) : "MD5";
@@ -504,6 +554,9 @@ public class CustomHttpFileHelp {
         });
         // 脚本内把远端响应流直接写入当前下载目标文件
         ScriptableObject.putProperty(scope, "httpDownload", new BaseFunction() {
+            /**
+             * 把远端响应流直接写入当前下载目标文件
+             */
             @Override
             public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
                 try {
@@ -534,6 +587,9 @@ public class CustomHttpFileHelp {
         });
         // 脚本内读取持久化状态
         ScriptableObject.putProperty(scope, "stateGet", new BaseFunction() {
+            /**
+             * 读取脚本持久化状态里的值
+             */
             @Override
             public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
                 var key = args.length > 0 ? Context.toString(args[0]) : "";
@@ -543,6 +599,9 @@ public class CustomHttpFileHelp {
         });
         // 脚本内写入持久化状态
         ScriptableObject.putProperty(scope, "stateSet", new BaseFunction() {
+            /**
+             * 写入脚本持久化状态并返回写入的值
+             */
             @Override
             public Object call(Context cx, Scriptable scope, Scriptable thisObj, Object[] args) {
                 var key = args.length > 0 ? Context.toString(args[0]) : "";
@@ -582,10 +641,16 @@ public class CustomHttpFileHelp {
         }
     }
 
+    /**
+     * 读取脚本持久化状态，配置里没有时返回空对象
+     */
     private static JSONObject loadScriptState() {
         return loadScriptState(ConfigHelp.load());
     }
 
+    /**
+     * 从已加载的配置里解出脚本持久化状态
+     */
     private static JSONObject loadScriptState(JSONObject cfg) {
         var b64 = cfg.optString("custom_state_b64", "");
         if (b64 == null || b64.isEmpty()) {
@@ -664,13 +729,12 @@ public class CustomHttpFileHelp {
      */
     private static Script compiledScript(Context cx) throws Exception {
         var text = script();
-        var cached = sCachedScript;
-        if (cached != null && text != null && text.equals(sCachedScriptText)) {
-            return cached;
+        var cached = sScriptCache;
+        if (cached != null && text != null && text.equals(cached.text)) {
+            return cached.script;
         }
         var compiled = cx.compileString(text, "custom-storage.js", 1, null);
-        sCachedScript = compiled;
-        sCachedScriptText = text;
+        sScriptCache = new ScriptCache(text, compiled);
         return compiled;
     }
 
@@ -706,19 +770,19 @@ public class CustomHttpFileHelp {
         return result.toString();
     }
 
-    /** 读取raw资源中的默认脚本；无Context时返回短兜底脚本，正常设置页会传入Context */
+    /** 读取raw资源中的默认脚本；无Context或读取失败时返回null，由调用方走兜底脚本 */
     private static String readDefaultScript(android.content.Context context) {
+        if (context == null) {
+            return null;
+        }
         try {
-            if (context == null) {
-                throw new IllegalStateException("context is null");
-            }
             var sourceContext = context.createPackageContext(MODULE_PACKAGE, android.content.Context.CONTEXT_IGNORE_SECURITY);
             try (var is = sourceContext.getResources().openRawResource(R.raw.custom_default)) {
                 return new String(is.readAllBytes(), StandardCharsets.UTF_8);
             }
         } catch (Exception e) {
             LogHelp.e(TAG, "read default custom script failed", e);
-            return "function testConnection(ctx){return false;}\n";
+            return null;
         }
     }
 
@@ -743,45 +807,6 @@ public class CustomHttpFileHelp {
         }
     }
 
-    /** 通知小米备份当前上传进度 */
-    private static void notifyProgress(Object listener, String taskId, long current, long total) {
-        if (listener == null) return;
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        invokeProgress(listener, "D0", new Class[]{String.class, long.class, long.class}, taskId, current, total);
-    }
-
-    /** 通知小米备份任务完成或失败 */
-    private static void notifyFinish(Object listener, String taskId, int code, String msg) {
-        if (listener == null) return;
-        taskId = ProgressCallbackHelp.safeString(taskId);
-        msg = ProgressCallbackHelp.safeString(msg);
-        invokeProgress(listener, "l0", new Class[]{String.class, int.class, String.class}, taskId, code, msg);
-    }
-
-    /** 兼容新版混淆名和旧版明文名，按参数签名兜底查找回调方法 */
-    private static void invokeProgress(Object listener, String method, Class<?>[] types, Object... args) {
-        try {
-            listener.getClass().getMethod(method, types).invoke(listener, args);
-        } catch (Exception e) {
-            try {
-                for (var m : listener.getClass().getMethods()) {
-                    if (m.getParameterCount() != types.length || m.getReturnType() != void.class) continue;
-                    var matched = true;
-                    for (var i = 0; i < types.length; i++) {
-                        if (m.getParameterTypes()[i] != types[i]) {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if (matched) {
-                        m.invoke(listener, args);
-                        return;
-                    }
-                }
-            } catch (Exception ignored) {}
-        }
-    }
-
     /** 脚本返回的HTTP请求描述 */
     private static class RequestSpec {
         String method;
@@ -798,6 +823,9 @@ public class CustomHttpFileHelp {
         final Object listener;
         final String taskId;
 
+        /**
+         * 保存当前上传的本地文件、进度回调和任务ID
+         */
         UploadContext(File localFile, Object listener, String taskId) {
             this.localFile = localFile;
             this.listener = listener;
@@ -809,6 +837,9 @@ public class CustomHttpFileHelp {
     private static class DownloadContext {
         final File localFile;
 
+        /**
+         * 保存当前下载的目标文件
+         */
         DownloadContext(File localFile) {
             this.localFile = localFile;
         }
@@ -828,22 +859,34 @@ public class CustomHttpFileHelp {
         private final Object listener;
         private final String taskId;
 
+        /**
+         * 绑定要上传的本地文件和进度回调
+         */
         FileRequestBody(File file, Object listener, String taskId) {
             this.file = file;
             this.listener = listener;
             this.taskId = taskId;
         }
 
+        /**
+         * 上传统一使用二进制流类型
+         */
         @Override
         public MediaType contentType() {
             return OCTET_STREAM;
         }
 
+        /**
+         * 请求体长度取本地文件长度
+         */
         @Override
         public long contentLength() {
             return file.length();
         }
 
+        /**
+         * 边读本地文件边写入请求体并按节奏回调进度
+         */
         @Override
         public void writeTo(okio.BufferedSink sink) throws IOException {
             var buffer = new byte[BUFFER_SIZE];
@@ -858,7 +901,7 @@ public class CustomHttpFileHelp {
                     var now = System.currentTimeMillis();
                     if (listener != null && (now - lastReportTime >= 200 || written == total)) {
                         lastReportTime = now;
-                        notifyProgress(listener, taskId, written, total);
+                        ProgressCallbackHelp.notifyProgress(listener, taskId, written, total);
                     }
                 }
             }

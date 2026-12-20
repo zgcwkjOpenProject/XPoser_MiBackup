@@ -1,6 +1,2 @@
-# Xposed 相关
--keep class com.xp.jdauto.hook.JDHookEntry { *; }
--keep class com.xp.jdauto.service.JDAccessibilityService { *; }
-
-# 保留所有 task 类
--keep class com.xp.jdauto.task.** { *; }
+# Xposed 入口类由框架按名字反射加载，不能被混淆或裁剪
+-keep class com.zgcwkj.xpmibackup.XposedEntry { *; }

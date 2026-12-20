@@ -83,7 +83,7 @@ public class ConfigHelp {
      * 保存配置为 INI 风格文本
      * 先创建父目录再打开文件，避免首次保存时 FileWriter 因目录不存在而失败
      */
-    public static void save(JSONObject json) {
+    public static boolean save(JSONObject json) {
         var file = new File(CONFIG_PATH);
         var dir = file.getParentFile();
         try {
@@ -92,7 +92,7 @@ public class ConfigHelp {
             }
         } catch (Exception e) {
             LogHelp.e(TAG, "create config dir failed: " + e.getMessage(), e);
-            return;
+            return false;
         }
 
         try (var writer = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8))) {
@@ -106,12 +106,13 @@ public class ConfigHelp {
             writer.flush();
         } catch (Exception e) {
             LogHelp.e(TAG, "save config failed: " + e.getMessage(), e);
-            return;
+            return false;
         }
         // 写入成功后同步刷新缓存，避免按mtime/size无法区分同秒内两次写入的场景
         sConfigCache = copyOf(json);
         sConfigLastModified = file.lastModified();
         sConfigLength = file.length();
+        return true;
     }
 
     /**
@@ -169,6 +170,9 @@ public class ConfigHelp {
         return map;
     }
 
+    /**
+     * 当前系统语言是否为中文
+     */
     private static boolean isChineseLocale() {
         return "zh".equalsIgnoreCase(Locale.getDefault().getLanguage());
     }
